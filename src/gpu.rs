@@ -67,33 +67,13 @@ pub struct GpuRenderer {
 
 impl GpuRenderer {
     pub fn probe_adapter() -> Result<(String, String)> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
-            ..Default::default()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .context("failed to find a compatible DX12/Vulkan GPU adapter")?;
+        let adapter = select_adapter()?;
         let info = adapter.get_info();
         Ok((info.name, format!("{:?}", info.backend)))
     }
 
     pub fn new(width: u32, height: u32) -> Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
-            ..Default::default()
-        });
-
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .context("failed to find a compatible DX12/Vulkan GPU adapter")?;
-
+        let adapter = select_adapter()?;
         let info = adapter.get_info();
         let adapter_name = info.name.clone();
         let backend_name = format!("{:?}", info.backend);
@@ -102,7 +82,7 @@ impl GpuRenderer {
             &wgpu::DeviceDescriptor {
                 label: Some("sprocket-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                required_limits: device_limits(&adapter),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -844,5 +824,100 @@ fn cover_uv(src_w: f32, src_h: f32, dst_w: f32, dst_h: f32) -> [f32; 4] {
         let keep = src_aspect / dst_aspect;
         let margin = (1.0 - keep) * 0.5;
         [0.0, margin, 1.0, 1.0 - margin]
+    }
+}
+
+fn is_software(info: &wgpu::AdapterInfo) -> bool {
+    info.device_type == wgpu::DeviceType::Cpu
+        || info.name.contains("Basic Render Driver")
+        || info.name.to_ascii_lowercase().contains("llvmpipe")
+}
+
+fn parse_backends(name: &str) -> Option<wgpu::Backends> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "dx12" | "d3d12" => wgpu::Backends::DX12,
+        "vulkan" | "vk" => wgpu::Backends::VULKAN,
+        "gl" | "gles" | "opengl" => wgpu::Backends::GL,
+        "auto" | "all" | "" => return None,
+        _ => return None,
+    })
+}
+
+fn request(backends: wgpu::Backends) -> Option<wgpu::Adapter> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() });
+    let preferred = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }));
+    if let Some(a) = &preferred {
+        if !is_software(&a.get_info()) {
+            return preferred;
+        }
+    }
+    // The preferred adapter is a software rasterizer (or none): look for any real GPU instead.
+    let mut hw: Vec<wgpu::Adapter> = instance
+        .enumerate_adapters(backends)
+        .into_iter()
+        .filter(|a| !is_software(&a.get_info()))
+        .collect();
+    hw.sort_by_key(|a| match a.get_info().device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        _ => 2,
+    });
+    hw.into_iter().next().or(preferred)
+}
+
+/// Pick the GPU to render on.
+///
+/// DX12 and Vulkan come first, exactly as before, so a machine with a working discrete GPU keeps
+/// the same adapter. Only when those backends offer nothing but a software rasterizer (for example
+/// WARP, "Microsoft Basic Render Driver", on an old iGPU without a DX12 driver) does Sprocket try
+/// OpenGL, which reaches the real GPU on those machines. `SPROCKET_BACKEND=dx12|vulkan|gl` forces
+/// one backend.
+pub fn select_adapter() -> Result<wgpu::Adapter> {
+    if let Some(b) = std::env::var("SPROCKET_BACKEND").ok().and_then(|v| parse_backends(&v)) {
+        return request(b).with_context(|| format!("no {b:?} GPU adapter found (SPROCKET_BACKEND)"));
+    }
+    let primary = request(wgpu::Backends::DX12 | wgpu::Backends::VULKAN);
+    if let Some(a) = &primary {
+        if !is_software(&a.get_info()) {
+            return Ok(primary.unwrap());
+        }
+    }
+    if let Some(gl) = request(wgpu::Backends::GL) {
+        if !is_software(&gl.get_info()) {
+            return Ok(gl);
+        }
+    }
+    primary.context("failed to find a compatible DX12/Vulkan/GL GPU adapter")
+}
+
+/// Every adapter wgpu can see, for `sprocket doctor`.
+pub fn list_adapters() -> Vec<(String, String, String)> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+    instance
+        .enumerate_adapters(wgpu::Backends::all())
+        .into_iter()
+        .map(|a| {
+            let i = a.get_info();
+            (i.name, format!("{:?}", i.backend), format!("{:?}", i.device_type))
+        })
+        .collect()
+}
+
+/// Default limits where the adapter supports them (every DX12/Vulkan GPU), otherwise the
+/// downlevel set sized to what the adapter offers (OpenGL on older iGPUs).
+pub(crate) fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let have = adapter.limits();
+    let want = wgpu::Limits::default();
+    if want.check_limits(&have) {
+        want
+    } else {
+        let mut l = wgpu::Limits::downlevel_defaults().using_resolution(have.clone());
+        l.max_storage_buffers_per_shader_stage = have.max_storage_buffers_per_shader_stage.min(want.max_storage_buffers_per_shader_stage);
+        l.max_storage_buffer_binding_size = have.max_storage_buffer_binding_size.min(want.max_storage_buffer_binding_size);
+        l
     }
 }

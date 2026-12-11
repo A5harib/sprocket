@@ -28,6 +28,7 @@ impl VideoEncoder {
         audio_path: Option<&Path>,
         output_path: &Path,
         kind: EncoderKind,
+        nv12_input: bool,
     ) -> Result<Self> {
         if let Some(parent) = output_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -57,7 +58,7 @@ impl VideoEncoder {
             "-f",
             "rawvideo",
             "-pix_fmt",
-            "rgba",
+            if nv12_input { "nv12" } else { "rgba" },
             "-s",
             &format!("{}x{}", width, height),
             "-r",

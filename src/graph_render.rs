@@ -1,6 +1,6 @@
 //! Renders graph scenes (see `graph.rs`) on the GPU and pipes frames to the encoder.
 
-use crate::decoder::{ClipPool, WindowSpec};
+use crate::decoder::{ClipPool, PixFmt, VideoFrame, WindowSpec};
 use crate::encoder::{EncoderKind, VideoEncoder};
 use crate::fonts::FontStore;
 use crate::gpu::GpuRenderer;
@@ -13,7 +13,9 @@ use crate::ui::UiRasterizer;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::SwashCache;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -29,6 +31,10 @@ struct Inst {
     cm: [f32; 4],
     ct: [f32; 4],
     cr: [f32; 4],
+    /// Source (0 RGBA, 1 YUV limited, 2 YUV full), kr, kb, folded grade desaturate.
+    ex: [f32; 4],
+    /// Folded grade dim colour and amount.
+    gd: [f32; 4],
 }
 
 #[repr(C)]
@@ -61,12 +67,38 @@ struct Tex {
     h: u32,
     /// For text: where the texture sits in the node's local px.
     local: Option<[f32; 4]>,
+    /// Planar video sampled directly: (1 limited / 2 full range, kr, kb). Zero for RGBA.
+    yuv: [f32; 3],
 }
 
 struct Target {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
+
+/// A video's decoded Y, U and V planes, converted to RGB on the GPU.
+struct YuvPlanes {
+    fmt: PixFmt,
+    w: u32,
+    h: u32,
+    planes: [wgpu::Texture; 3],
+    uniform: wgpu::Buffer,
+    /// For the conversion pass (`fs_yuv`).
+    bind: wgpu::BindGroup,
+    /// For sampling the planes straight from `fs_inst`.
+    direct: wgpu::BindGroup,
+}
+
+/// One readback buffer in the ring of frames in flight.
+struct Slot {
+    buf: wgpu::Buffer,
+    ready: Arc<AtomicBool>,
+    sub: Option<wgpu::SubmissionIndex>,
+}
+
+/// Frames in flight between submit and readback, so the GPU renders frame N+1 while the CPU
+/// copies frame N out.
+const RING: usize = 5;
 
 pub struct RenderOptions {
     pub encoder: EncoderKind,
@@ -90,13 +122,26 @@ impl Usage {
     }
 }
 
+/// Instances `a..b` drawn with one texture and one fragment shader variant.
+type Batch = (u32, u32, Option<TexKey>, u8);
+
+/// Fragment shader variants (see `graph.wgsl`), one pipeline each.
+const FS_VARIANTS: [&str; 7] = ["fs_solid", "fs_tex1", "fs_yuv1", "fs_tile1", "fs_texn", "fs_tilen", "fs_blur"];
+const V_SOLID: u8 = 0;
+const V_TEX1: u8 = 1;
+const V_YUV1: u8 = 2;
+const V_TILE1: u8 = 3;
+const V_TEXN: u8 = 4;
+const V_TILEN: u8 = 5;
+const V_BLUR: u8 = 6;
+
 enum Pass {
     /// Draw instance batches straight onto the canvas.
-    Direct(Vec<(u32, u32, Option<TexKey>)>),
+    Direct(Vec<Batch>),
     /// Draw into the layer target, then composite with a velocity blur.
-    Blurred(Vec<(u32, u32, Option<TexKey>)>, CompU),
+    Blurred(Vec<Batch>, CompU),
     /// Average sub-frames, then composite.
-    Accumulate(Vec<Vec<(u32, u32, Option<TexKey>)>>),
+    Accumulate(Vec<Vec<Batch>>),
     Grade(GradeU),
 }
 
@@ -120,29 +165,41 @@ struct GraphGpu<'g> {
     gpu: &'g GpuRenderer,
     w: u32,
     h: u32,
-    inst_pipeline: wgpu::RenderPipeline,
+    inst_pipelines: Vec<wgpu::RenderPipeline>,
     comp_over: wgpu::RenderPipeline,
     comp_add: wgpu::RenderPipeline,
     grade_pipeline: wgpu::RenderPipeline,
+    yuv_pipeline: wgpu::RenderPipeline,
+    yuv_layout: wgpu::BindGroupLayout,
+    nv12_pipeline: wgpu::RenderPipeline,
+    /// (w / 4) x (h * 3 / 2) RGBA8 target holding the packed NV12 frame, when NV12 output is on.
+    nv12: Option<(Target, [wgpu::BindGroup; 2])>,
     g0_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
     full_layout: wgpu::BindGroupLayout,
     samp_clamp: wgpu::Sampler,
     samp_repeat: wgpu::Sampler,
     globals: wgpu::Buffer,
-    inst_buf: wgpu::Buffer,
+    /// One instance buffer per ring slot, so writing frame N+1's instances never touches a
+    /// buffer the GPU is still reading for frame N.
+    inst_buf: Vec<wgpu::Buffer>,
     inst_cap: u64,
-    g0: wgpu::BindGroup,
+    g0: Vec<wgpu::BindGroup>,
     white: Tex,
     canvas: [Target; 2],
     layer: Target,
     accum: Target,
-    readback: wgpu::Buffer,
+    /// Tight bytes per output row and output rows (RGBA or packed NV12).
+    out_row: u32,
+    out_rows: u32,
     padded_row: u32,
+    ring: Vec<Slot>,
+    pending: VecDeque<usize>,
+    next_slot: usize,
 }
 
 impl<'g> GraphGpu<'g> {
-    fn new(gpu: &'g GpuRenderer, w: u32, h: u32) -> Self {
+    fn new(gpu: &'g GpuRenderer, w: u32, h: u32, nv12_out: bool) -> Self {
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("graph-shaders"),
@@ -209,7 +266,7 @@ impl<'g> GraphGpu<'g> {
         };
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph-tex"),
-            entries: &[tex_entry(0)],
+            entries: &[tex_entry(0), tex_entry(1), tex_entry(2), tex_entry(3)],
         });
         let full_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph-full"),
@@ -279,10 +336,39 @@ impl<'g> GraphGpu<'g> {
                 cache: None,
             })
         };
-        let inst_pipeline = pipeline("graph-inst", &[&g0_layout, &tex_layout], "vs_inst", "fs_inst", Some(premul));
+        let inst_pipelines = FS_VARIANTS
+            .iter()
+            .map(|fs| pipeline(fs, &[&g0_layout, &tex_layout], "vs_inst", fs, Some(premul)))
+            .collect();
         let comp_over = pipeline("graph-comp-over", &[&full_layout], "vs_full", "fs_composite", Some(premul));
         let comp_add = pipeline("graph-comp-add", &[&full_layout], "vs_full", "fs_composite", Some(additive));
         let grade_pipeline = pipeline("graph-grade", &[&full_layout], "vs_full", "fs_grade", None);
+        let yuv_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph-yuv"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                tex_entry(2),
+                tex_entry(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let yuv_pipeline = pipeline("graph-yuv", &[&yuv_layout], "vs_full", "fs_yuv", None);
+        let nv12_pipeline = pipeline("graph-nv12", &[&full_layout], "vs_full", "fs_nv12", None);
 
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("graph-globals"),
@@ -293,8 +379,11 @@ impl<'g> GraphGpu<'g> {
         gpu.queue
             .write_buffer(&globals, 0, bytemuck::cast_slice(&[w as f32, h as f32, 0.0, 0.0]));
         let inst_cap = 4096u64;
-        let inst_buf = Self::make_inst_buf(device, inst_cap);
-        let g0 = Self::make_g0(device, &g0_layout, &globals, &inst_buf, &samp_clamp, &samp_repeat);
+        let inst_buf: Vec<wgpu::Buffer> = (0..RING).map(|_| Self::make_inst_buf(device, inst_cap)).collect();
+        let g0 = inst_buf
+            .iter()
+            .map(|b| Self::make_g0(device, &g0_layout, &globals, b, &samp_clamp, &samp_repeat))
+            .collect();
 
         let target = |label: &str| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -316,23 +405,69 @@ impl<'g> GraphGpu<'g> {
         let layer = target("layer");
         let accum = target("accum");
 
-        let padded_row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("graph-readback"),
-            size: padded_row as u64 * h as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let nv12_out = nv12_out && w % 4 == 0 && h % 2 == 0;
+        let (out_row, out_rows) = if nv12_out { (w, h * 3 / 2) } else { (w * 4, h) };
+        let padded_row = out_row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let ring = (0..RING)
+            .map(|_| Slot {
+                buf: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("graph-readback"),
+                    size: padded_row as u64 * out_rows as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+                ready: Arc::new(AtomicBool::new(false)),
+                sub: None,
+            })
+            .collect();
 
         let white = upload_tex(gpu, &tex_layout, 1, 1, &[255, 255, 255, 255], None);
+        let nv12 = nv12_out.then(|| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("nv12"),
+                size: wgpu::Extent3d { width: w / 4, height: h * 3 / 2, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let size: [f32; 4] = [w as f32, h as f32, 0.0, 0.0];
+            let bind = |src: &Target| {
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nv12-u"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                gpu.queue.write_buffer(&buf, 0, bytemuck::cast_slice(&size));
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("nv12"),
+                    layout: &full_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&src.view) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&samp_clamp) },
+                    ],
+                })
+            };
+            let binds = [bind(&canvas[0]), bind(&canvas[1])];
+            (Target { texture, view }, binds)
+        });
         Self {
             gpu,
             w,
             h,
-            inst_pipeline,
+            inst_pipelines,
             comp_over,
             comp_add,
             grade_pipeline,
+            yuv_pipeline,
+            yuv_layout,
+            nv12_pipeline,
+            nv12,
             g0_layout,
             tex_layout,
             full_layout,
@@ -346,9 +481,133 @@ impl<'g> GraphGpu<'g> {
             canvas,
             layer,
             accum,
-            readback,
+            out_row,
+            out_rows,
             padded_row,
+            ring,
+            pending: VecDeque::new(),
+            next_slot: 0,
         }
+    }
+
+    fn nv12_out(&self) -> bool {
+        self.nv12.is_some()
+    }
+
+    /// Upload a planar video frame and make sure its RGB target texture exists. The conversion
+    /// itself runs in the next `submit`.
+    /// With `rgb`, the frame is converted into that RGBA texture by a pass in the next `submit`
+    /// (needed for tiling). Without it, the returned texture samples the planes directly.
+    fn upload_yuv(&self, frame: &VideoFrame, planes: &mut Option<YuvPlanes>, rgb: Option<&mut Option<Tex>>) -> Option<Tex> {
+        let (w, h, fmt) = (frame.width, frame.height, frame.fmt);
+        let (cw, ch) = match fmt {
+            PixFmt::Yuv420 => (w / 2, h / 2),
+            _ => (w, h),
+        };
+        let device = &self.gpu.device;
+        let fresh = !matches!(planes, Some(p) if p.fmt == fmt && p.w == w && p.h == h);
+        if fresh {
+            let plane = |pw: u32, ph: u32| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("video-plane"),
+                    size: wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            };
+            let textures = [plane(w, h), plane(cw, ch), plane(cw, ch)];
+            let views: Vec<wgpu::TextureView> = textures.iter().map(|t| t.create_view(&Default::default())).collect();
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("yuv-u"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("yuv"),
+                layout: &self.yuv_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[1]) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[2]) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.samp_clamp) },
+                ],
+            });
+            let direct = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("yuv-direct"),
+                layout: &self.tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[1]) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[2]) },
+                ],
+            });
+            *planes = Some(YuvPlanes { fmt, w, h, planes: textures, uniform, bind, direct });
+        }
+        let p = planes.as_ref().unwrap();
+        let c = frame.color;
+        self.gpu.queue.write_buffer(
+            &p.uniform,
+            0,
+            bytemuck::cast_slice(&[c.kr, c.kb, if c.full_range { 1.0f32 } else { 0.0 }, 0.0]),
+        );
+        let ysize = (w * h) as usize;
+        let csize = (cw * ch) as usize;
+        let write = |t: &wgpu::Texture, pw: u32, ph: u32, data: &[u8]| {
+            self.gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pw), rows_per_image: Some(ph) },
+                wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+            );
+        };
+        write(&p.planes[0], w, h, &frame.data[..ysize]);
+        write(&p.planes[1], cw, ch, &frame.data[ysize..ysize + csize]);
+        write(&p.planes[2], cw, ch, &frame.data[ysize + csize..ysize + 2 * csize]);
+
+        let Some(rgb) = rgb else {
+            return Some(Tex {
+                texture: p.planes[0].clone(),
+                bind: p.direct.clone(),
+                w,
+                h,
+                local: None,
+                yuv: [if c.full_range { 2.0 } else { 1.0 }, c.kr, c.kb],
+            });
+        };
+        if !matches!(rgb, Some(t) if t.w == w && t.h == h) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("video-rgb"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&view) },
+                ],
+            });
+            *rgb = Some(Tex { texture, bind, w, h, local: None, yuv: [0.0; 3] });
+        }
+        None
     }
 
     fn make_inst_buf(device: &wgpu::Device, cap: u64) -> wgpu::Buffer {
@@ -417,35 +676,47 @@ impl<'g> GraphGpu<'g> {
             cap *= 2;
         }
         self.inst_cap = cap;
-        self.inst_buf = Self::make_inst_buf(&self.gpu.device, cap);
-        self.g0 = Self::make_g0(
-            &self.gpu.device,
-            &self.g0_layout,
-            &self.globals,
-            &self.inst_buf,
-            &self.samp_clamp,
-            &self.samp_repeat,
-        );
+        self.inst_buf = (0..RING).map(|_| Self::make_inst_buf(&self.gpu.device, cap)).collect();
+        self.g0 = self
+            .inst_buf
+            .iter()
+            .map(|b| Self::make_g0(&self.gpu.device, &self.g0_layout, &self.globals, b, &self.samp_clamp, &self.samp_repeat))
+            .collect();
     }
 
-    /// Encode all passes for one frame and read the result back as tight RGBA.
-    fn render(
+    /// Encode all passes for one frame, submit them and queue the readback. Finished frames come
+    /// out of `pop`.
+    fn submit(
         &mut self,
         insts: &[Inst],
         passes: &[Pass],
         background: [f32; 4],
         textures: &HashMap<TexKey, Tex>,
-    ) -> Result<Vec<u8>> {
+        converts: &[(&YuvPlanes, &Tex)],
+    ) -> Result<()> {
+        // Make room in the ring first.
+        debug_assert!(self.pending.len() < RING);
         self.ensure_capacity(insts.len().max(1) as u64);
         if !insts.is_empty() {
-            self.gpu.queue.write_buffer(&self.inst_buf, 0, bytemuck::cast_slice(insts));
+            self.gpu.queue.write_buffer(&self.inst_buf[self.next_slot], 0, bytemuck::cast_slice(insts));
         }
         let device = &self.gpu.device;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("graph-frame") });
         let mut cur = 0usize;
 
+        for (planes, rgb) in converts {
+            let view = rgb.texture.create_view(&Default::default());
+            let mut pass = enc.begin_render_pass(&rp!(&view, wgpu::LoadOp::Clear(wgpu::Color::BLACK)));
+            pass.set_pipeline(&self.yuv_pipeline);
+            pass.set_bind_group(0, &planes.bind, &[]);
+            pass.draw(0..6, 0..1);
+        }
+
         let clear = |c: [f32; 4]| wgpu::LoadOp::Clear(wgpu::Color { r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: c[3] as f64 });
-        {
+        // Clear as part of the first pass when it draws straight onto the canvas: one full-screen
+        // pass fewer.
+        let clear_in_first = matches!(passes.first(), Some(Pass::Direct(_)));
+        if !clear_in_first {
             let _p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -459,10 +730,14 @@ impl<'g> GraphGpu<'g> {
             });
         }
 
-        let draw_batches = |pass: &mut wgpu::RenderPass, batches: &[(u32, u32, Option<TexKey>)]| {
-            pass.set_pipeline(&self.inst_pipeline);
-            pass.set_bind_group(0, &self.g0, &[]);
-            for (a, b, key) in batches {
+        let draw_batches = |pass: &mut wgpu::RenderPass, batches: &[Batch]| {
+            pass.set_bind_group(0, &self.g0[self.next_slot], &[]);
+            let mut current = u8::MAX;
+            for (a, b, key, v) in batches {
+                if *v != current {
+                    pass.set_pipeline(&self.inst_pipelines[*v as usize]);
+                    current = *v;
+                }
                 let bind = match key {
                     None => &self.white.bind,
                     Some(k) => match textures.get(k) {
@@ -475,10 +750,11 @@ impl<'g> GraphGpu<'g> {
             }
         };
 
-        for p in passes {
+        for (pi, p) in passes.iter().enumerate() {
             match p {
                 Pass::Direct(batches) => {
-                    let mut pass = enc.begin_render_pass(&rp!(&self.canvas[cur].view, wgpu::LoadOp::Load));
+                    let load = if pi == 0 && clear_in_first { clear(background) } else { wgpu::LoadOp::Load };
+                    let mut pass = enc.begin_render_pass(&rp!(&self.canvas[cur].view, load));
                     draw_batches(&mut pass, batches);
                 }
                 Pass::Blurred(batches, cu) => {
@@ -530,43 +806,127 @@ impl<'g> GraphGpu<'g> {
             }
         }
 
+        let slot = self.next_slot;
+        let src = match &self.nv12 {
+            Some((target, binds)) => {
+                let mut pass = enc.begin_render_pass(&rp!(&target.view, wgpu::LoadOp::Clear(wgpu::Color::BLACK)));
+                pass.set_pipeline(&self.nv12_pipeline);
+                pass.set_bind_group(0, &binds[cur], &[]);
+                pass.draw(0..6, 0..1);
+                drop(pass);
+                &target.texture
+            }
+            None => &self.canvas[cur].texture,
+        };
+        let size = src.size();
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.canvas[cur].texture,
+                texture: src,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &self.readback,
+                buffer: &self.ring[slot].buf,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(self.padded_row),
-                    rows_per_image: Some(self.h),
+                    rows_per_image: Some(self.out_rows),
                 },
             },
-            wgpu::Extent3d { width: self.w, height: self.h, depth_or_array_layers: 1 },
+            wgpu::Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 },
         );
-        self.gpu.queue.submit(Some(enc.finish()));
-
-        let slice = self.readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
+        let sub = self.gpu.queue.submit(Some(enc.finish()));
+        let ready = self.ring[slot].ready.clone();
+        ready.store(false, Ordering::Release);
+        self.ring[slot].buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            if r.is_ok() {
+                ready.store(true, Ordering::Release);
+            }
         });
-        device.poll(wgpu::Maintain::Wait);
-        rx.recv().context("GPU map channel dropped")??;
-        let mapped = slice.get_mapped_range();
-        let row = (self.w * 4) as usize;
+        self.ring[slot].sub = Some(sub);
+        self.pending.push_back(slot);
+        self.next_slot = (slot + 1) % RING;
+        Ok(())
+    }
+
+    /// The oldest frame in flight. Blocks only while more than `keep` frames are in flight,
+    /// otherwise returns `None` if the oldest frame isn't done yet.
+    fn pop(&mut self, keep: usize) -> Result<Option<Vec<u8>>> {
+        let Some(&slot) = self.pending.front() else {
+            return Ok(None);
+        };
+        let device = &self.gpu.device;
+        if !self.ring[slot].ready.load(Ordering::Acquire) {
+            if self.pending.len() > keep {
+                let sub = self.ring[slot].sub.clone().context("readback without a submission")?;
+                device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+                while !self.ring[slot].ready.load(Ordering::Acquire) {
+                    device.poll(wgpu::Maintain::Wait);
+                }
+            } else {
+                device.poll(wgpu::Maintain::Poll);
+                if !self.ring[slot].ready.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+            }
+        }
+        self.pending.pop_front();
+        let buf = &self.ring[slot].buf;
+        let mapped = buf.slice(..).get_mapped_range();
+        let row = self.out_row as usize;
         let stride = self.padded_row as usize;
-        let mut out = vec![0u8; row * self.h as usize];
-        for y in 0..self.h as usize {
-            out[y * row..(y + 1) * row].copy_from_slice(&mapped[y * stride..y * stride + row]);
+        let rows = self.out_rows as usize;
+        let mut out = vec![0u8; row * rows];
+        if row == stride {
+            fast_copy(&mapped[..row * rows], &mut out);
+        } else {
+            for y in 0..rows {
+                fast_copy(&mapped[y * stride..y * stride + row], &mut out[y * row..(y + 1) * row]);
+            }
         }
         drop(mapped);
-        self.readback.unmap();
-        Ok(out)
+        buf.unmap();
+        Ok(Some(out))
     }
+}
+
+/// Copy out of a mapped readback buffer. On integrated GPUs (OpenGL on Intel) that memory is
+/// write-combined and uncached, where plain loads crawl at ~0.3 GB/s; SSE4.1 streaming loads read
+/// it about 7x faster. On cached memory (DX12/Vulkan readback heaps) they behave like normal loads.
+fn fast_copy(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sse4.1") && (src.as_ptr() as usize) % 16 == 0 {
+            // SAFETY: SSE4.1 is present and `src` is 16-byte aligned; lengths match.
+            unsafe { stream_copy(src, dst) };
+            return;
+        }
+    }
+    dst.copy_from_slice(src);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_copy(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let n = src.len() / 64 * 64;
+    let mut s = src.as_ptr();
+    let mut d = dst.as_mut_ptr();
+    let end = s.add(n);
+    while s < end {
+        let a = _mm_stream_load_si128(s as *mut __m128i);
+        let b = _mm_stream_load_si128(s.add(16) as *mut __m128i);
+        let c = _mm_stream_load_si128(s.add(32) as *mut __m128i);
+        let e = _mm_stream_load_si128(s.add(48) as *mut __m128i);
+        _mm_storeu_si128(d as *mut __m128i, a);
+        _mm_storeu_si128(d.add(16) as *mut __m128i, b);
+        _mm_storeu_si128(d.add(32) as *mut __m128i, c);
+        _mm_storeu_si128(d.add(48) as *mut __m128i, e);
+        s = s.add(64);
+        d = d.add(64);
+    }
+    dst[n..].copy_from_slice(&src[n..]);
 }
 
 /// Upload premultiplied RGBA as a texture with its bind group.
@@ -587,9 +947,14 @@ fn upload_tex(gpu: &GpuRenderer, layout: &wgpu::BindGroupLayout, w: u32, h: u32,
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&view) },
+        ],
     });
-    Tex { texture, bind, w, h, local }
+    Tex { texture, bind, w, h, local, yuv: [0.0; 3] }
 }
 
 fn write_tex(gpu: &GpuRenderer, texture: &wgpu::Texture, w: u32, h: u32, rgba: &[u8]) {
@@ -604,6 +969,23 @@ fn write_tex(gpu: &GpuRenderer, texture: &wgpu::Texture, w: u32, h: u32, rgba: &
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
+}
+
+/// `fs_grade` on one premultiplied colour.
+fn grade_color(c: [f32; 4], desat: f32, dim: f32, dc: [f32; 4]) -> [f32; 4] {
+    let mut rgb = [c[0], c[1], c[2]];
+    if desat > 1e-4 {
+        let l = rgb[0] * 0.3 + rgb[1] * 0.59 + rgb[2] * 0.11;
+        for v in &mut rgb {
+            *v += (l - *v) * desat.clamp(0.0, 1.0);
+        }
+    }
+    if dim > 1e-4 {
+        for (k, v) in rgb.iter_mut().enumerate() {
+            *v += (dc[k] * c[3] - *v) * dim.clamp(0.0, 1.0);
+        }
+    }
+    [rgb[0], rgb[1], rgb[2], c[3]]
 }
 
 fn still_comp(w: u32, h: u32, weight: f32) -> CompU {
@@ -836,6 +1218,46 @@ fn on_screen(item: &DrawItem, rect: [f32; 4], w: f32, h: f32) -> bool {
     true
 }
 
+/// Which fragment shader draws this instance. Mirrors the per-pixel choices the shader would
+/// make: an affine quad has the same texel footprint everywhere, so the CPU can tell up front
+/// whether one bilinear sample is enough.
+fn variant(inst: &Inst, tex: Option<&Tex>) -> u8 {
+    let mode = (inst.params[0] + 0.5) as i32;
+    let Some(t) = tex else {
+        return V_SOLID;
+    };
+    match mode {
+        0 => return V_SOLID,
+        3 => return V_BLUR,
+        _ => {}
+    }
+    let [a, b, c, d] = inst.m;
+    let det = a * d - b * c;
+    let multi = if det.abs() < 1e-12 {
+        true
+    } else {
+        // d(local)/d(screen x) and d(local)/d(screen y)
+        let (lxx, lxy) = (d / det, -b / det);
+        let (lyx, lyy) = (-c / det, a / det);
+        let (su, sv) = if mode == 2 {
+            (1.0 / inst.uv[0].max(1e-3), 1.0 / inst.uv[1].max(1e-3))
+        } else {
+            ((inst.uv[2] - inst.uv[0]) / inst.rect[2].max(1e-6), (inst.uv[3] - inst.uv[1]) / inst.rect[3].max(1e-6))
+        };
+        let (tw, th) = (t.w as f32, t.h as f32);
+        let fx = ((su * lxx * tw).powi(2) + (sv * lxy * th).powi(2)).sqrt();
+        let fy = ((su * lyx * tw).powi(2) + (sv * lyy * th).powi(2)).sqrt();
+        fx.max(fy) > 1.0 + 1e-3
+    };
+    match (mode, multi) {
+        (2, false) => V_TILE1,
+        (2, true) => V_TILEN,
+        (_, false) if inst.ex[0] > 0.5 => V_YUV1,
+        (_, false) => V_TEX1,
+        (_, true) => V_TEXN,
+    }
+}
+
 fn build_inst(item: &DrawItem, tex: Option<&Tex>) -> Option<Inst> {
     let mut rect = item.rect;
     let (mut mode, mut uv) = (0.0f32, [0.0, 0.0, 1.0, 1.0]);
@@ -897,6 +1319,11 @@ fn build_inst(item: &DrawItem, tex: Option<&Tex>) -> Option<Inst> {
         cm,
         ct,
         cr,
+        ex: match tex {
+            Some(t) if mode != 2.0 => [t.yuv[0], t.yuv[1], t.yuv[2], 0.0],
+            _ => [0.0; 4],
+        },
+        gd: [0.0; 4],
     })
 }
 
@@ -918,7 +1345,9 @@ pub fn render_graph(scene: &GraphScene, assets_dir: &Path, out_path: &Path, opts
             scene.node_count()
         );
     }
-    let mut gg = GraphGpu::new(&gpu, scene.width, scene.height);
+    let nv12_out = std::env::var_os("SPROCKET_RGBA_OUT").is_none();
+    let planar_in = std::env::var_os("SPROCKET_RGBA_DECODE").is_none();
+    let mut gg = GraphGpu::new(&gpu, scene.width, scene.height, nv12_out);
 
     let mut fonts = FontStore::load(assets_dir)?;
     for f in &scene.fonts {
@@ -960,6 +1389,8 @@ pub fn render_graph(scene: &GraphScene, assets_dir: &Path, out_path: &Path, opts
 
     // 1. Usage pass: when each texture is first and last needed, and how large it gets.
     let mut usage = Usage::default();
+    // Videos drawn tiled need an RGBA copy (the repeat sampler can't read the chroma planes).
+    let mut tile_videos: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut items: Vec<DrawItem> = Vec::new();
     for f in 0..total {
         let t = f as f64 / fps;
@@ -974,6 +1405,9 @@ pub fn render_graph(scene: &GraphScene, assets_dir: &Path, out_path: &Path, opts
                     continue;
                 }
                 if let Some(k) = tex_key_for(it, &flat) {
+                    if let (TexKey::Video(i), UvMode::Tile { .. } | UvMode::Fit(Fit::Tile)) = (&k, &it.uv) {
+                        tile_videos.insert(*i);
+                    }
                     usage.mark(k, f);
                 }
                 if let DrawSource::Static(i) = it.source {
@@ -1003,10 +1437,18 @@ pub fn render_graph(scene: &GraphScene, assets_dir: &Path, out_path: &Path, opts
         }
     }
     let video_count = specs.len();
-    let mut clips = ClipPool::from_windows(scene.fps, opts.max_decoders.max(1), specs);
+    let mut clips = ClipPool::from_windows(scene.fps, opts.max_decoders.max(1), specs, planar_in);
 
     let audio_path: Option<PathBuf> = scene.audio.as_ref().map(|a| assets_dir.join(a));
-    let encoder = VideoEncoder::start(scene.width, scene.height, scene.fps, audio_path.as_deref(), out_path, opts.encoder)?;
+    let encoder = VideoEncoder::start(
+        scene.width,
+        scene.height,
+        scene.fps,
+        audio_path.as_deref(),
+        out_path,
+        opts.encoder,
+        gg.nv12_out(),
+    )?;
     if !opts.json {
         println!(
             "[sprocket] Encoder: {} | Audio: {} | {} video windows",
@@ -1019,9 +1461,13 @@ pub fn render_graph(scene: &GraphScene, assets_dir: &Path, out_path: &Path, opts
     let t_loop = Instant::now();
 
     let mut textures: HashMap<TexKey, Tex> = HashMap::new();
+    // Per video, RING sets of planes used in turn, so an upload never overwrites planes a frame
+    // still in flight is reading.
+    let mut yuv: HashMap<usize, (usize, Vec<Option<YuvPlanes>>)> = HashMap::new();
     let mut peak_textures = 0usize;
     let mut peak_decoders = 0usize;
     let bg = scene.background.premul(1.0);
+    let fold_grades = std::env::var_os("SPROCKET_NO_GRADE_FOLD").is_none();
     let (mut t_build, mut t_gpu, mut t_send, mut t_raster) = (0f64, 0f64, 0f64, 0f64);
 
     for f in 0..total {
@@ -1035,6 +1481,10 @@ pub fn render_graph(scene: &GraphScene, assets_dir: &Path, out_path: &Path, opts
             Some(last) => *last + 1 >= f,
             None => matches!(k, TexKey::Image(_)),
         });
+        yuv.retain(|i, _| textures.contains_key(&TexKey::Video(*i)) || usage.last.get(&TexKey::Video(*i)).is_some_and(|l| *l + 1 >= f));
+        let mut converts: Vec<(usize, usize)> = Vec::new();
+        let mut frame_bg = bg;
+        let mut folded = false;
 
         let mut insts: Vec<Inst> = Vec::new();
         let mut passes: Vec<Pass> = Vec::new();
@@ -1046,7 +1496,20 @@ pub fn render_graph(scene: &GraphScene, assets_dir: &Path, out_path: &Path, opts
                     let d = desaturate.as_ref().map(|v| v.eval(t)).unwrap_or(0.0);
                     let m = dim.as_ref().map(|v| v.eval(t)).unwrap_or(0.0);
                     if d > 1e-4 || m > 1e-4 {
-                        passes.push(Pass::Grade(GradeU { params: [d, m, 0.0, 0.0], dim: dim_color.0 }));
+                        // Fold the grade into the instances below it when they all draw straight
+                        // onto the canvas: saves a full-screen pass. Layer targets (motion blur)
+                        // or an earlier fold keep the separate pass.
+                        if fold_grades && !folded && passes.iter().all(|p| matches!(p, Pass::Direct(_))) {
+                            let dc = dim_color.0;
+                            for inst in insts.iter_mut() {
+                                inst.ex[3] = d.clamp(0.0, 1.0);
+                                inst.gd = [dc[0], dc[1], dc[2], m.clamp(0.0, 1.0)];
+                            }
+                            frame_bg = grade_color(frame_bg, d, m, dc);
+                            folded = true;
+                        } else {
+                            passes.push(Pass::Grade(GradeU { params: [d, m, 0.0, 0.0], dim: dim_color.0 }));
+                        }
                     }
                 }
                 Layer::Nodes { motion_blur, .. } => {
@@ -1061,7 +1524,7 @@ pub fn render_graph(scene: &GraphScene, assets_dir: &Path, out_path: &Path, opts
                     for &ts in &times {
                         items.clear();
                         ev.layer_items(li, ts, &mut items);
-                        let mut batches: Vec<(u32, u32, Option<TexKey>)> = Vec::new();
+                        let mut batches: Vec<Batch> = Vec::new();
                         for it in &items {
                             // Skip off-screen items before touching textures.
                             if is_cullable(it, &flat) && !on_screen(it, it.rect, cw, ch) {
@@ -1073,12 +1536,30 @@ pub fn render_graph(scene: &GraphScene, assets_dir: &Path, out_path: &Path, opts
                                 Some(TexKey::Video(i)) => {
                                     let vkey = TexKey::Video(i);
                                     if !uploaded_video.contains(&i) {
-                                        if let Some((w, h, rgba)) = clips.video_frame(&format!("n{i}"), f) {
-                                            match textures.get(&vkey) {
-                                                Some(tx) if tx.w == w && tx.h == h => gg.write(&tx.texture, w, h, rgba),
-                                                _ => {
-                                                    let tx = gg.upload(w, h, rgba, None);
-                                                    textures.insert(vkey.clone(), tx);
+                                        if let Some(vf) = clips.video_frame(&format!("n{i}"), f) {
+                                            let (w, h) = (vf.width, vf.height);
+                                            if vf.fmt == PixFmt::Rgba {
+                                                match textures.get(&vkey) {
+                                                    Some(tx) if tx.w == w && tx.h == h => gg.write(&tx.texture, w, h, vf.data),
+                                                    _ => {
+                                                        let tx = gg.upload(w, h, vf.data, None);
+                                                        textures.insert(vkey.clone(), tx);
+                                                    }
+                                                }
+                                            } else {
+                                                let ring = yuv.entry(i).or_insert_with(|| (0, (0..RING).map(|_| None).collect()));
+                                                let set = ring.0;
+                                                ring.0 = (set + 1) % RING;
+                                                let planes = &mut ring.1[set];
+                                                if tile_videos.contains(&i) {
+                                                    let mut rgb = textures.remove(&vkey);
+                                                    gg.upload_yuv(&vf, planes, Some(&mut rgb));
+                                                    if let Some(t) = rgb {
+                                                        textures.insert(vkey.clone(), t);
+                                                    }
+                                                    converts.push((i, set));
+                                                } else if let Some(t) = gg.upload_yuv(&vf, planes, None) {
+                                                    textures.insert(vkey.clone(), t);
                                                 }
                                             }
                                             uploaded_video.push(i);
@@ -1143,11 +1624,12 @@ pub fn render_graph(scene: &GraphScene, assets_dir: &Path, out_path: &Path, opts
                             if !on_screen(it, inst.rect, cw, ch) {
                                 continue;
                             }
+                            let v = variant(&inst, tex);
                             let idx = insts.len() as u32;
                             insts.push(inst);
                             match batches.last_mut() {
-                                Some(b) if b.2 == key && b.1 == idx => b.1 = idx + 1,
-                                _ => batches.push((idx, idx + 1, key)),
+                                Some(b) if b.2 == key && b.3 == v && b.1 == idx => b.1 = idx + 1,
+                                _ => batches.push((idx, idx + 1, key, v)),
                             }
                         }
                         sub_batches.push(batches);
@@ -1177,16 +1659,26 @@ pub fn render_graph(scene: &GraphScene, assets_dir: &Path, out_path: &Path, opts
 
         t_build += tb.elapsed().as_secs_f64();
         let tg = Instant::now();
-        let rgba = gg.render(&insts, &passes, bg, &textures)?;
+        let conv: Vec<(&YuvPlanes, &Tex)> = converts
+            .iter()
+            .filter_map(|(i, set)| Some((yuv.get(i)?.1[*set].as_ref()?, textures.get(&TexKey::Video(*i))?)))
+            .collect();
+        gg.submit(&insts, &passes, frame_bg, &textures, &conv)?;
+        drop(conv);
+        while let Some(frame) = gg.pop(RING - 1)? {
+            let ts = Instant::now();
+            encoder.send_frame(frame)?;
+            t_send += ts.elapsed().as_secs_f64();
+        }
         t_gpu += tg.elapsed().as_secs_f64();
-        let ts = Instant::now();
-        encoder.send_frame(rgba)?;
-        t_send += ts.elapsed().as_secs_f64();
         if !opts.json && f % 60 == 0 {
             println!("[sprocket] frame {}/{} ({} quads, {} textures)", f, total, insts.len(), textures.len());
         }
     }
 
+    while let Some(frame) = gg.pop(0)? {
+        encoder.send_frame(frame)?;
+    }
     let codec = encoder.codec_name;
     encoder.finish()?;
     let render_s = t_loop.elapsed().as_secs_f64();

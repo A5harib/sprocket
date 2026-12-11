@@ -274,6 +274,10 @@ fn run_doctor(as_json: bool) -> Result<()> {
                 "adapter": gpu_name,
                 "backend": gpu_backend,
                 "error": gpu_error,
+                "all_adapters": crate::gpu::list_adapters()
+                    .into_iter()
+                    .map(|(n, b, t)| serde_json::json!({"name": n, "backend": b, "type": t}))
+                    .collect::<Vec<_>>(),
             },
             "ffmpeg": ffmpeg_ok,
             "encoders": {
@@ -756,6 +760,7 @@ fn render_scene(
         audio_path.as_deref(),
         out_path,
         encoder_kind,
+        false,
     )?;
     if !as_json {
         println!(

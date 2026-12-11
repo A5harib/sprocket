@@ -25,6 +25,19 @@ The whole 20.45 s reel (614 frames: feed, freeze, pull back to the paper column,
 | HyperFrames local | 190.4s | screenshot capture, 2 workers |
 | Sprocket graph scene | 13.6s | 48.6 render fps, `h264_qsv`, SSIM 0.972 against the HyperFrames render |
 
+### PCs without a DX12 or Vulkan GPU driver
+
+On an i5-4590 with Intel HD 4600, wgpu only finds Microsoft's software rasterizer (WARP) on DX12. Sprocket now falls back to OpenGL there, which reaches the real GPU, and renders graph scenes as NV12 with video sampled straight from its decoded YUV planes. A 1920x1080, 52.4 s, 1572-frame scene:
+
+| Build | Total time | Speedup |
+|---|---|---|
+| Before (WARP) | 1671.5s | 1x |
+| Now (OpenGL on the HD 4600) | 41.3s | 40.5x |
+
+Decoding the scene's clips and encoding 1572 frames with no rendering at all already takes 17.2 to 18.4 s on that PC, so 100x (16.7 s) is out of reach on it. `docs/perf-intel-hd4600.md` has the measurements. Machines with a DX12 or Vulkan driver pick their adapter exactly as before.
+
+Overrides: `SPROCKET_BACKEND=dx12|vulkan|gl` forces a backend. `SPROCKET_RGBA_OUT=1`, `SPROCKET_RGBA_DECODE=1` and `SPROCKET_NO_GRADE_FOLD=1` turn off NV12 output, planar YUV decode and grade folding if one of them ever misbehaves.
+
 ## Two scene formats
 
 - **Feed scenes** (`sprocket schema`): one scrolling column of reel tiles. The four opening tests in `examples/blinked-02/v*.json` use it.
@@ -91,5 +104,5 @@ Available `--variant` presets: `v1-phone`, `v2-fullbleed`, `v3-strip`, `v4-pullb
 - `src/scene.rs`: declarative JSON feed scene format with GSAP-compatible easing curves, timeline velocity queries, and layout math
 - `src/gpu.rs` and `src/shaders.wgsl`: `wgpu` offscreen compositing, cover-fit UV mapping, rounded-rect clipping, adaptive up to 64-tap directional motion blur, desaturation, and dim grading
 - `src/fonts.rs` and `src/ui.rs`: pure-Rust WOFF2 decompression via `wuff`, text shaping via `cosmic-text`, and cached per-reel vector chrome via `tiny-skia`
-- `src/decoder.rs`: windowed on-demand `ffmpeg` clip decoding that spawns only the 1 to 3 clips visible in the current frame window and releases scrolled-out clips immediately
-- `src/encoder.rs`: single-pass raw RGBA pipe into `h264_qsv` with fallback to `h264_mf` and `libx264`, muxed directly with audio
+- `src/decoder.rs`: windowed on-demand `ffmpeg` clip decoding that spawns only the 1 to 3 clips visible in the current frame window and releases scrolled-out clips immediately, decoding 4:2:0 and 4:4:4 clips to planar YUV for graph scenes
+- `src/encoder.rs`: single-pass raw RGBA or NV12 pipe into `h264_qsv` with fallback to `h264_mf` and `libx264`, muxed directly with audio
